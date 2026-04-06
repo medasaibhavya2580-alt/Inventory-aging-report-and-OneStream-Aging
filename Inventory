@@ -1,0 +1,692 @@
+"logic to display dynamic BOH unit & values for geting invertory aging
+ZP2P Inventory One Stream Ageing – Short Notes
+Report Overview
+
+Radio button V5 in ZP2P_INVENTORY_AGEING_RPT fetches data from ZP2P_INVENTORY.
+Logic is similar to V1 output, but structured into a custom structure:
+
+ZP2P_INVENTORY_ONESTREAMAGING
+
+
+
+
+Selection & Organizational Data
+
+Company Code (BUKRS) is passed from the selection screen.
+Plant (Validation Area / Valuation Area) is derived from:
+
+T001K using BUKRS → BWKEY.
+
+
+Multiple plants are supported and aggregated at company code level.
+
+
+Material Valuation & Stock
+
+Material Stock & Value fetched from MBEW:
+
+MATNR – Material
+LBKUM – Stock quantity
+SALK3 – Stock value
+BWTAR – Valuation Type (filtered based on selection)
+
+
+Valuation Class (BKLAS) is determined from MBEW.
+
+
+G/L Account Determination
+
+G/L Account is derived using:
+
+T030 with:
+
+BKLAS (from MBEW)
+KTOSL = 'BSX'
+
+
+
+
+Derived G/L is validated/compar ed against configurable values in TVARVC.
+
+
+Profit Center Derivation
+
+Profit Center (PRCTR) fetched from MARC using MATNR + PLANT.
+Profit Center Text (KTEXT) fetched from CEPC.
+
+
+Goods Receipt History
+
+Goods Receipt movements extracted from EKBE:
+
+Movement Types: 101 (GR) and 102 (GR Reversal).
+
+
+Sales-order-related stock excluded using EKPO:
+
+Exclude when:
+
+PSTYP ≠ '0' or
+KNTTP ≠ blank
+
+
+
+
+
+
+Key Calculations
+Total BOH (Balance on Hand)
+
+Sum of LBKUM from MBEW at company code / valuation area level.
+
+Total BOH Value
+
+Based on SALK3 from MBEW.
+
+Average MAP
+Average MAP = SALK3 / LBKUM
+
+Total BOH Value = Total BOH × Average MAP
+
+
+Currency conversion to USD applied when the option is selected, using a predefined exchange rate.
+
+
+Inventory Ageing Buckets
+Stock is split into 6 ageing slabs:
+
+0 – 30 days
+31 – 60 days
+61 – 90 days
+91 – 180 days
+181 – 360 days
+> 360 days
+
+Each bucket stores:
+
+Quantity (UNIT)
+Value (VAL)
+
+
+Output Fields (Main)
+
+MATNR
+PLANT
+COMPANYCODE
+FISCALYEAR
+PERIOD
+VENDOR, NAME
+GL_ACCOUNT
+PROFIT_CENTER
+WAERS
+TOT_BOH, TOT_VAL
+BOH1–BOH6_UNIT
+BOH1–BOH6_VAL
+
+Logic for BOH units and values 
+
+TYPES: BEGIN OF lty_univers,
+           start_dt TYPE datum,
+           end_dt   TYPE datum,
+           boh      TYPE char6,
+           res      TYPE percentagetransfer,
+         END OF lty_univers.
+  DATA: lt_univers TYPE STANDARD TABLE OF lty_univers,
+        ls_univers TYPE lty_univers,
+        lv_end     TYPE sy-datum.
+  DATA: lt_output    LIKE i_output,
+        lt_output_v2 LIKE i_output_v2,
+        lt_output_v5 LIKE i_output_v5,
+        fname        TYPE char20,
+        fname1       TYPE char20,
+        fname2       TYPE char20,
+        fname3       TYPE char20,
+        fname4       TYPE char20,
+        fname5       TYPE char20,
+        lv_today     TYPE datum,
+        lv_poper     TYPE t009b-poper,
+        lv_per_start TYPE sy-datum,
+        lv_per_end   TYPE sy-datum,
+        lv_year      TYPE t009b-bdatj.
+  DATA lv_avg TYPE p LENGTH 16 DECIMALS 3.
+
+  lv_today = sy-datum.
+  lv_year  = sy-datum(4).
+  " Determine option
+*  DATA(lv_option) = COND i(
+*     WHEN r_v1 = abap_true THEN 1
+*     ELSE 2
+*   ).
+  DATA(lv_option) = COND i(
+      WHEN r_v1 = abap_true THEN 1
+      WHEN r_v5 = abap_true THEN 5
+      ELSE 2
+    ).
+  " Fetch BOH configuration
+  SELECT zoption, zstart, zend, colnumber, res_per
+    FROM zp2p_output_agng
+    INTO TABLE @DATA(lt_boh_config)
+    WHERE zoption = @lv_option.
+  SORT lt_boh_config BY zstart ASCENDING.
+  " Build universal BOH bucket table
+  LOOP AT lt_boh_config ASSIGNING FIELD-SYMBOL(<lfs_boh_conf>).
+    IF <lfs_boh_conf>-zoption = '1'.
+      ls_univers-start_dt = lv_today - <lfs_boh_conf>-zend + 1 .
+      ls_univers-end_dt   = lv_today - <lfs_boh_conf>-zstart + 1 .
+      ls_univers-boh      = <lfs_boh_conf>-colnumber.
+      ls_univers-res      = <lfs_boh_conf>-res_per.
+      APPEND ls_univers TO lt_univers.
+      CLEAR ls_univers.
+    ELSEIF <lfs_boh_conf>-zoption = '2'.
+      lv_poper = <lfs_boh_conf>-zstart.
+      IF lv_poper LE '12'.
+        CALL FUNCTION 'FIRST_DAY_IN_PERIOD_GET'
+          EXPORTING
+            i_gjahr = lv_year
+            i_periv = 'IM'
+            i_poper = lv_poper
+          IMPORTING
+            e_date  = lv_per_start.
+        CALL FUNCTION 'LAST_DAY_IN_PERIOD_GET'
+          EXPORTING
+            i_gjahr = lv_year
+            i_periv = 'IM'
+            i_poper = lv_poper
+          IMPORTING
+            e_date  = lv_per_end.
+      ENDIF.
+      IF <lfs_boh_conf>-colnumber = 'BOH13'.
+        READ TABLE lt_univers ASSIGNING FIELD-SYMBOL(<lfs_boh01>) WITH KEY boh = 'BOH1'.
+        IF sy-subrc EQ 0.
+          CLEAR:  lv_per_end, lv_per_end.
+          CLEAR lv_end.
+          lv_end = <lfs_boh01>-start_dt - 1.
+          lv_per_end = lv_end.
+          CALL FUNCTION 'RP_CALC_DATE_IN_INTERVAL'
+            EXPORTING
+              date      = lv_per_end
+              days      = '00'
+              years     = '00'
+              months    = '24'
+              signum    = '-'
+            IMPORTING
+              calc_date = lv_per_start.
+        ENDIF.
+      ELSEIF  <lfs_boh_conf>-colnumber = 'BOH14'.
+        READ TABLE lt_univers ASSIGNING <lfs_boh01> WITH KEY boh = 'BOH13'.
+        IF sy-subrc EQ 0.
+          CLEAR:  lv_per_end, lv_per_end.
+          CLEAR lv_end.
+          lv_end = <lfs_boh01>-start_dt - 1.
+          lv_per_end = lv_end.
+          CALL FUNCTION 'RP_CALC_DATE_IN_INTERVAL'
+            EXPORTING
+              date      = lv_per_end
+              days      = '00'
+              years     = '00'
+              months    = '12'
+              signum    = '-'
+            IMPORTING
+              calc_date = lv_per_start.
+        ENDIF.
+      ENDIF.
+      ls_univers-start_dt = lv_per_start.
+      ls_univers-end_dt   = lv_per_end.
+      ls_univers-boh      = <lfs_boh_conf>-colnumber.
+      ls_univers-res      = <lfs_boh_conf>-res_per.
+      APPEND ls_univers TO lt_univers.
+      CLEAR ls_univers.
+      SORT lt_univers BY boh ASCENDING.
+    ELSEIF <lfs_boh_conf>-zoption = '5'.
+      ls_univers-start_dt = lv_today - <lfs_boh_conf>-zend + 1 .
+      ls_univers-end_dt   = lv_today - <lfs_boh_conf>-zstart + 1 .
+      ls_univers-boh      = <lfs_boh_conf>-colnumber.
+      APPEND ls_univers TO lt_univers.
+      CLEAR ls_univers.
+    ENDIF.
+endloop.
+
+LOOP AT gt_matdoc ASSIGNING FIELD-SYMBOL(<lfs_matdoc>).
+
+    CLEAR: fname, fname1, fname2,fname3,fname4,fname5.
+
+    IF ( r_v2 = abap_true OR r_v4 = abap_true )  AND <lfs_matdoc>-budat IS INITIAL.
+
+      LOOP AT i_mvke INTO wa_mvke WHERE matnr = <lfs_matdoc>-matnr.
+
+        IF wa_mvke-vmsta = 'Z5'.
+
+          DATA(l_z5) = abap_true.
+
+        ELSE.
+
+          DATA(l_nonz5) = abap_true.
+
+        ENDIF.
+
+      ENDLOOP.
+
+      IF ( l_z5 = abap_true AND l_nonz5 = abap_true ).
+
+        fname  = |Z_BAL_Z5|.
+
+        fname1 = ||.
+
+        fname2  = |Z_Z5_DIFF|.
+
+      ELSEIF l_z5 = abap_true.
+
+        fname1 = ||.
+
+      ELSE.
+
+        fname  = |Z_BAL_OTHER|.
+
+        fname1 = ||.
+
+      ENDIF.
+
+    ELSE.
+
+      LOOP AT lt_univers ASSIGNING FIELD-SYMBOL(<lfs_uni>)
+
+        WHERE start_dt <= <lfs_matdoc>-budat
+
+          AND end_dt   >= <lfs_matdoc>-budat.
+
+        fname  = |{ <lfs_uni>-boh }_UNIT|.
+
+        fname1 = |{ <lfs_uni>-boh }_VAL|.
+
+        fname3 = replace( val = <lfs_uni>-boh
+
+                          sub = 'BOH'
+
+                          with = 'RES' ).
+
+        fname4  = |{ fname3 }_PER|.
+
+        fname5  = |{ fname3 }_VAL|.
+
+        EXIT.
+
+      ENDLOOP.
+
+      IF fname IS INITIAL OR fname1 IS INITIAL.
+
+        CONTINUE.
+
+      ENDIF.
+
+    ENDIF.
+
+    " Read existing output
+
+    IF r_v1 = abap_true OR r_v3 = abap_true.
+
+      READ TABLE lt_output ASSIGNING FIELD-SYMBOL(<lfs_out>)
+
+        WITH KEY matnr = <lfs_matdoc>-matnr plant = <lfs_matdoc>-werks.
+
+    ELSEIF r_v2 = abap_true OR r_v4 = abap_true.
+
+      READ TABLE lt_output_v2 ASSIGNING FIELD-SYMBOL(<lfs_out_v2>)
+
+        WITH KEY matnr = <lfs_matdoc>-matnr plant = <lfs_matdoc>-werks.
+
+    ELSEIF r_v5 = abap_true.
+
+      READ TABLE lt_output_v5 ASSIGNING FIELD-SYMBOL(<lfs_out_v5>)
+
+        WITH KEY matnr = <lfs_matdoc>-matnr plant = <lfs_matdoc>-werks.
+
+    ENDIF.
+
+    " ------------------------------------
+
+    " CASE 1: Existing row → update buckets
+
+    " ------------------------------------
+
+    IF sy-subrc = 0.
+
+      IF r_v1 = abap_true OR r_v3 = abap_true.
+
+        ASSIGN COMPONENT fname  OF STRUCTURE <lfs_out> TO FIELD-SYMBOL(<fs_boh_unit>).
+
+        IF sy-subrc = 0 AND  <fs_boh_unit> IS ASSIGNED.
+<fs_boh_unit> = <fs_boh_unit> + <lfs_matdoc>-menge.
+
+        ENDIF.
+
+        ASSIGN COMPONENT fname1 OF STRUCTURE <lfs_out> TO FIELD-SYMBOL(<fs_boh_val>).
+
+        IF sy-subrc = 0.
+
+        ENDIF.
+
+        ASSIGN COMPONENT fname4 OF STRUCTURE <lfs_out> TO FIELD-SYMBOL(<fs_res_per>).
+
+        IF sy-subrc = 0.
+
+        ENDIF.
+
+        ASSIGN COMPONENT fname5 OF STRUCTURE <lfs_out> TO FIELD-SYMBOL(<fs_res_val>).
+
+        IF sy-subrc = 0.
+
+        ENDIF.
+
+
+        IF <fs_res_per> IS ASSIGNED.
+<fs_res_per> = <fs_boh_unit>  * <lfs_uni>-res.
+
+        ENDIF.
+
+        IF <fs_boh_val> IS ASSIGNED.
+
+          CLEAR: lv_avg.
+
+          IF p_chk = abap_true.
+
+            READ TABLE i_output ASSIGNING FIELD-SYMBOL(<lfs_outpu1st>) INDEX 1.
+
+          ELSE.
+
+            READ TABLE i_output ASSIGNING <lfs_outpu1st>
+
+       WITH KEY matnr = <lfs_matdoc>-matnr plant = <lfs_matdoc>-werks.
+
+          ENDIF.
+
+          IF sy-subrc = 0.
+
+            lv_avg = <lfs_outpu1st>-tot_val / <lfs_outpu1st>-tot_boh.
+
+          ENDIF.
+<fs_boh_val> =  <fs_boh_unit> * lv_avg.
+
+        ENDIF.
+
+        IF <fs_res_val> IS ASSIGNED.
+<fs_res_val> = <fs_boh_val> * <lfs_uni>-res.
+
+        ENDIF.
+
+
+      ELSEIF r_v2 = abap_true OR r_v4 = abap_true.
+
+        ASSIGN COMPONENT fname  OF STRUCTURE <lfs_out_v2> TO <fs_boh_unit>.
+
+        IF sy-subrc = 0 AND <fs_boh_unit> IS ASSIGNED.
+<fs_boh_unit> = <fs_boh_unit> + <lfs_matdoc>-menge.
+
+        ENDIF.
+
+        ASSIGN COMPONENT fname1 OF STRUCTURE <lfs_out_v2> TO <fs_boh_val>.
+
+        IF sy-subrc = 0.
+
+        ENDIF.
+
+        ASSIGN COMPONENT fname4 OF STRUCTURE <lfs_out_v2> TO  <fs_res_per>.
+
+        IF sy-subrc = 0.
+
+        ENDIF.
+
+        ASSIGN COMPONENT fname5 OF STRUCTURE <lfs_out_v2> TO  <fs_res_val>.
+
+        IF sy-subrc = 0.
+
+        ENDIF.
+
+        IF <lfs_matdoc>-budat IS NOT INITIAL. "++Ydalvi
+
+          IF <fs_res_per> IS ASSIGNED.
+<fs_res_per> = <fs_boh_unit>  * <lfs_uni>-res.
+
+          ENDIF.
+
+*        ENDIF."++Ydalvi"--by Prakash
+
+          IF <fs_boh_val> IS ASSIGNED.
+
+            CLEAR: lv_avg.
+
+            IF p_chk = abap_true.
+
+              READ TABLE i_output_v2 ASSIGNING FIELD-SYMBOL(<lfs_output2nd>) INDEX 1.
+
+            ELSE.
+
+              READ TABLE i_output_v2 ASSIGNING <lfs_output2nd>
+
+       WITH KEY matnr = <lfs_matdoc>-matnr plant = <lfs_matdoc>-werks.
+
+            ENDIF.
+
+            IF sy-subrc = 0.
+
+              lv_avg = <lfs_output2nd>-tot_val / <lfs_output2nd>-tot_boh.
+
+            ENDIF.
+<fs_boh_val> =  <fs_boh_unit> * lv_avg.
+
+            IF <fs_res_val> IS ASSIGNED.
+<fs_res_val> = <fs_boh_val> * <lfs_uni>-res.
+
+            ENDIF.
+
+          ENDIF.
+
+        ENDIF."++byprakash
+
+        IF fname2 IS NOT INITIAL.
+
+          ASSIGN COMPONENT fname2  OF STRUCTURE <lfs_out_v2> TO <fs_boh_unit>.
+
+          IF sy-subrc = 0 AND <fs_boh_unit> IS ASSIGNED.
+<fs_boh_unit> = |*|.
+
+          ENDIF.
+
+        ENDIF.
+
+      ELSEIF r_v5 = abap_true.
+
+        IF  <fs_boh_unit> IS ASSIGNED.
+
+          ASSIGN COMPONENT fname  OF STRUCTURE <lfs_out_v5> TO <fs_boh_unit>.
+
+          IF sy-subrc = 0 AND  <fs_boh_unit> IS ASSIGNED.
+<fs_boh_unit> = <fs_boh_unit> + <lfs_matdoc>-menge.
+
+          ENDIF.
+
+        ENDIF.
+
+        IF <fs_boh_val> IS ASSIGNED.
+
+          ASSIGN COMPONENT fname1 OF STRUCTURE <lfs_out_v5> TO <fs_boh_val>.
+
+          IF sy-subrc = 0.
+
+          ENDIF.
+
+        ENDIF.
+
+        IF <fs_boh_val> IS ASSIGNED.
+
+          CLEAR lv_avg.
+
+          IF p_chk = abap_true.
+
+            READ TABLE i_output_v5 ASSIGNING FIELD-SYMBOL(<lfs_output5>) INDEX 1.
+
+          ELSE.
+
+            READ TABLE i_output_v5 ASSIGNING <lfs_output5>
+
+              WITH KEY matnr = <lfs_matdoc>-matnr
+
+                       plant = <lfs_matdoc>-werks .
+
+          ENDIF.
+
+          IF sy-subrc = 0 AND <lfs_output5>-tot_boh IS NOT INITIAL.
+
+            lv_avg = <lfs_output5>-tot_val / <lfs_output5>-tot_boh.
+
+          ENDIF.
+<fs_boh_val> = <fs_boh_unit> * lv_avg.
+
+        ENDIF.
+
+      ENDIF.
+
+      CONTINUE.
+
+    ENDIF.
+ IF r_v1 = abap_true OR r_v3 = abap_true.
+      IF p_chk = abap_true.
+        READ TABLE i_output ASSIGNING FIELD-SYMBOL(<lfs_base>)
+        WITH KEY matnr = <lfs_matdoc>-matnr.
+      ELSE.
+        READ TABLE i_output ASSIGNING <lfs_base>
+          WITH KEY matnr = <lfs_matdoc>-matnr plant = <lfs_matdoc>-werks.
+      ENDIF.
+      IF sy-subrc = 0.
+        DATA(ls_new) = <lfs_base>.
+      ENDIF.
+      APPEND INITIAL LINE TO lt_output ASSIGNING <lfs_out>.
+    ELSEIF r_v2 = abap_true OR r_v4 = abap_true.
+      IF p_chk = abap_true.
+        READ TABLE i_output_v2 ASSIGNING FIELD-SYMBOL(<lfs_base1>)
+        WITH KEY matnr = <lfs_matdoc>-matnr.
+      ELSE.
+        READ TABLE i_output_v2 ASSIGNING <lfs_base1>
+          WITH KEY matnr = <lfs_matdoc>-matnr plant = <lfs_matdoc>-werks.
+      ENDIF.
+      IF sy-subrc = 0 AND <lfs_base1> IS ASSIGNED .
+        DATA(ls_new_v2) = <lfs_base1>.
+      ENDIF.
+      APPEND INITIAL LINE TO lt_output_v2 ASSIGNING <lfs_out_v2>.
+    ELSEIF r_v5 = abap_true.
+      READ TABLE i_output_v5 ASSIGNING  FIELD-SYMBOL(<lfs_base5>)
+        WITH KEY matnr = <lfs_matdoc>-matnr plant = <lfs_matdoc>-werks .
+      IF sy-subrc = 0.
+        DATA(ls_new5) = <lfs_base5>.
+      ENDIF.
+      APPEND INITIAL LINE TO lt_output_v5 ASSIGNING <lfs_out_v5>.
+    ENDIF.
+    IF r_v1 = abap_true OR r_v3 = abap_true.
+      " Copy base metadata
+<lfs_out> = CORRESPONDING #( ls_new ).
+<lfs_out>-matnr = <lfs_matdoc>-matnr.
+<lfs_out>-plant = <lfs_matdoc>-werks.
+      " Assign bucket fields
+      ASSIGN COMPONENT fname  OF STRUCTURE <lfs_out> TO <fs_boh_unit>.
+      IF sy-subrc = 0 AND <fs_boh_unit> IS ASSIGNED.
+<fs_boh_unit> = <lfs_matdoc>-menge.
+      ENDIF.
+      ASSIGN COMPONENT fname1 OF STRUCTURE <lfs_out> TO <fs_boh_val>.
+      IF sy-subrc = 0.
+      ENDIF.
+      ASSIGN COMPONENT fname4  OF STRUCTURE <lfs_out> TO <fs_res_per>.
+      IF sy-subrc = 0.
+      ENDIF.
+      ASSIGN COMPONENT fname5  OF STRUCTURE <lfs_out> TO <fs_res_val>.
+      IF sy-subrc = 0.
+      ENDIF.
+      IF <fs_res_per> IS ASSIGNED.
+<fs_res_per> = <fs_boh_unit> * <lfs_uni>-res.
+      ENDIF.
+      IF <fs_boh_val> IS ASSIGNED.
+        IF p_chk = abap_true.
+          READ TABLE i_output ASSIGNING <lfs_outpu1st> INDEX 1.
+        ELSE.
+          READ TABLE i_output ASSIGNING <lfs_outpu1st>
+       WITH KEY matnr = <lfs_matdoc>-matnr plant = <lfs_matdoc>-werks.
+        ENDIF.
+        IF sy-subrc NE 0.
+          MESSAGE e004(zp2p_mess).
+        ENDIF.
+        CLEAR lv_avg.
+        lv_avg = <lfs_outpu1st>-tot_val / <lfs_outpu1st>-tot_boh.
+<fs_boh_val> = <fs_boh_unit> * lv_avg.
+        IF <fs_res_val> IS ASSIGNED.
+<fs_res_val> = <fs_boh_val> * <lfs_uni>-res.
+        ENDIF.
+      ENDIF.
+    ELSEIF r_v2 = abap_true OR r_v4 = abap_true.
+      " Copy base metadata
+<lfs_out_v2> = CORRESPONDING #( ls_new_v2 ).
+<lfs_out_v2>-matnr = <lfs_matdoc>-matnr.
+<lfs_out_v2>-plant = <lfs_matdoc>-werks.
+      " Assign bucket fields
+      ASSIGN COMPONENT fname  OF STRUCTURE <lfs_out_v2> TO <fs_boh_unit>.
+      IF sy-subrc = 0 AND <fs_boh_unit> IS ASSIGNED.
+<fs_boh_unit> = <lfs_matdoc>-menge.
+      ENDIF.
+      ASSIGN COMPONENT fname1 OF STRUCTURE <lfs_out_v2> TO <fs_boh_val>.
+      IF sy-subrc = 0.
+      ENDIF.
+      ASSIGN COMPONENT fname4  OF STRUCTURE <lfs_out_v2> TO <fs_res_per>.
+      IF sy-subrc = 0.
+      ENDIF.
+      ASSIGN COMPONENT fname5  OF STRUCTURE <lfs_out_v2> TO <fs_res_val>.
+      IF sy-subrc = 0.
+      ENDIF.
+      IF <lfs_matdoc>-budat IS NOT INITIAL. "++Ydalvi
+        IF <fs_res_per> IS ASSIGNED.
+<fs_res_per> = <fs_boh_unit> * <lfs_uni>-res.
+        ENDIF.
+*      ENDIF."++Ydalvi--Praksh
+        IF <fs_boh_val> IS ASSIGNED.
+          IF p_chk = abap_true.
+            READ TABLE i_output_v2 ASSIGNING FIELD-SYMBOL(<lfs_outputv2>) INDEX 1.
+          ELSE.
+            READ TABLE i_output_v2  ASSIGNING <lfs_outputv2>
+                WITH KEY matnr = <lfs_matdoc>-matnr plant = <lfs_matdoc>-werks.
+          ENDIF.
+          IF sy-subrc NE 0.
+            MESSAGE e004(zp2p_mess).
+          ENDIF.
+          CLEAR lv_avg.
+          lv_avg = <lfs_outputv2>-tot_val / <lfs_outputv2>-tot_boh.
+<fs_boh_val> = <fs_boh_unit> * lv_avg.
+          IF <fs_res_val> IS ASSIGNED.
+<fs_res_val> = <fs_boh_val> * <lfs_uni>-res.
+          ENDIF.
+        ENDIF.
+      ENDIF."++Prakash
+      IF fname2 IS NOT INITIAL.
+        ASSIGN COMPONENT fname2  OF STRUCTURE <lfs_out_v2> TO <fs_boh_unit>.
+        IF  sy-subrc = 0 AND <fs_boh_unit> IS ASSIGNED.
+<fs_boh_unit> = |*|.
+        ENDIF.
+      ENDIF.
+    ELSEIF r_v5 = abap_true AND ls_new5 IS NOT INITIAL.
+<lfs_out_v5> = CORRESPONDING #( ls_new5 ).
+<lfs_out_v5>-matnr = <lfs_matdoc>-matnr.
+<lfs_out_v5>-plant = <lfs_matdoc>-werks.
+      " Assign bucket fields
+      ASSIGN COMPONENT fname  OF STRUCTURE <lfs_out_v5> TO <fs_boh_unit>.
+      IF sy-subrc = 0 AND <fs_boh_unit> IS ASSIGNED.
+<fs_boh_unit> = <lfs_matdoc>-menge.
+      ENDIF.
+      ASSIGN COMPONENT fname1 OF STRUCTURE <lfs_out_v5> TO <fs_boh_val>.
+      IF sy-subrc = 0.
+      ENDIF.
+      IF <fs_boh_val> IS ASSIGNED.
+        READ TABLE i_output_v5 ASSIGNING <lfs_output5> WITH KEY matnr = <lfs_matdoc>-matnr plant = <lfs_matdoc>-werks .
+        IF sy-subrc NE 0.
+        ENDIF.
+        CLEAR lv_avg.
+        lv_avg = <lfs_output5>-tot_val / <lfs_output5>-tot_boh.
+<fs_boh_val> = <fs_boh_unit> * lv_avg.
+      ENDIF.
+    ENDIF.
+  ENDLOOP.
+
